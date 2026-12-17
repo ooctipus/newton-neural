@@ -159,6 +159,18 @@ class SharedJointOptimizer(DirectOptimizer):
         # Native DOF order defines both the input scatter and the output gather.
         slots = [6 * j + slot for j, kind in enumerate(joints) for slot in _SLOTS[kind]]
         self.slots = torch.tensor(slots, device=device)
+        # The parent DOF of a joint's first DOF skips welded bodies and stays in the same tree.
+        edges = [(j, j) for j in range(self.nodes)]
+        for j, first in enumerate(mj.jnt_dofadr):
+            parent = int(mj.dof_parentid[first])
+            if parent >= 0:
+                other = int(mj.dof_jntid[parent])
+                edges.extend(((j, other), (other, j)))
+        if self.bf16:
+            from .g2_bf16 import G2Inference  # noqa: PLC0415 - Triton is optional for FP32 inference.
+
+            self.inference = G2Inference(self, edges, slots)
+            return
         self.padded = self.log.new_zeros(batch, 6 * self.nodes, 7)
         self.features = self.log.new_zeros(batch, self.nodes, self.weights.input_size)
         mask = self.log.new_zeros(6 * self.nodes)
@@ -180,27 +192,6 @@ class SharedJointOptimizer(DirectOptimizer):
             self.pool = pool / pool.sum(1, keepdim=True)
             self.active_units = groups.bincount(minlength=len(self.counts)) > 0
 
-        # The parent DOF of a joint's first DOF skips welded bodies and stays in the same tree.
-        edges = [(j, j) for j in range(self.nodes)]
-        for j, first in enumerate(mj.jnt_dofadr):
-            parent = int(mj.dof_parentid[first])
-            if parent >= 0:
-                other = int(mj.dof_jntid[parent])
-                edges.extend(((j, other), (other, j)))
-        if self.bf16:
-            from .g2_bf16 import trunk  # noqa: PLC0415 - Triton is optional for FP32 inference.
-
-            neighbors = [[] for _ in joints]
-            for src, dst in edges:
-                neighbors[dst].append(src)
-            degree = max(map(len, neighbors))
-            self.neighbors = torch.tensor(
-                [row + [-1] * (degree - len(row)) for row in neighbors], device=device, dtype=torch.int32
-            )
-            self.weights.bfloat16()
-            self.pool = self.pool.bfloat16()
-            self.bf16_trunk = trunk
-            return
         edges = torch.tensor(sorted(edges, key=lambda e: e[1]), device=device)
         offsets = self.nodes * torch.arange(batch, device=device)
         self.source, self.target = (edges[None] + offsets[:, None, None]).flatten(0, 1).T.contiguous()
@@ -228,6 +219,8 @@ class SharedJointOptimizer(DirectOptimizer):
 
     def forward(self, gradient):
         self.previous = gradient
+        if self.bf16:
+            return self.inference(self, gradient.contiguous())
         batch = len(gradient)
         tiny = torch.finfo(gradient.dtype).tiny
         zeros = gradient.new_zeros(batch, len(self.counts))
@@ -252,10 +245,7 @@ class SharedJointOptimizer(DirectOptimizer):
         )
         net = self.weights
         features = self.features.flatten(0, 1)
-        if self.bf16:
-            hidden = self.bf16_trunk(net, features, self.neighbors)
-        else:
-            hidden = net.trunk(features, self.source, self.target, self.inv_degree)
+        hidden = net.trunk(features, self.source, self.target, self.inv_degree)
         direction = net.direction_head(hidden).view(batch, -1).index_select(1, self.slots).tanh()
         nodes = hidden.view(batch, self.nodes, -1)
         if self.scale_by == "embodiment":
