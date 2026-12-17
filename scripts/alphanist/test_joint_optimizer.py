@@ -13,8 +13,9 @@ from types import SimpleNamespace
 import torch
 import torch.distributed as dist
 import warp as wp
-from joint_optimizer import SharedJointOptimizer
 from pilot import Trainer
+
+from newton_neural._src.nedo.joint import SharedJointOptimizer
 
 
 def build(trees, checkpoint=None, **options):

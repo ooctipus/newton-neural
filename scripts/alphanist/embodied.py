@@ -11,11 +11,11 @@ from pilot import PilotSolver
 from torch import nn
 from torch.nn import functional as F
 
-from newton_neural.nedo import NeDOReduced, NeuralReducedOptimizer
+from newton_neural._src.nedo.joint import DirectOptimizer
+from newton_neural.nedo import NeuralReducedOptimizer
 
 OWNERS = ("table", "board", "franka", "fixture", "held")
 DEFAULT_LATENT_SIZE = 96
-A8_BUDGETS = (1, 1, 2, 2, 4, 5, 5, 5, 10, 10, 20, 30)
 
 
 def inertia_features(mass, com, principal, quaternion):
@@ -102,55 +102,6 @@ class FixedOwner(NeuralReducedOptimizer):
     def __init__(self, name, width):
         super().__init__(["hinge"] * 7 + ["slide"] * 2 if name == "franka" else ["free"], width=width)
         self.name = name
-
-
-class DirectOptimizer(NeDOReduced):
-    """Keep accepted steps and synchronized budgets for either batched architecture."""
-
-    def bind(self, solver):
-        super().bind(solver)
-        self.history = self.log.new_zeros(len(self.log), solver.mj_model.nv, 3, 2)
-        for e in self.embodiments:
-            e.history = self.history[:, e._vstart : e._vstart + e.nv]
-
-    def initialize(self, qpos):
-        super().initialize(qpos)
-        if self.budgets is not None:
-            self.budget_counts.scatter_add_(0, self.budgets, torch.ones_like(self.budgets))
-
-    def sample_budgets(self, seed):
-        """Draw one A8 budget per training world and renew it only on a world reset."""
-        self.generator = torch.Generator(device=self.log.device).manual_seed(seed)
-        self.choices = torch.tensor(A8_BUDGETS, device=self.log.device)
-        self.budgets = torch.empty(len(self.log), device=self.log.device, dtype=torch.long)
-        self.budget_counts = torch.zeros(31, device=self.log.device, dtype=torch.long)
-        self.reset()
-
-    def reset(self, world_mask=None):
-        super().reset(world_mask)
-        if self.budgets is not None:
-            idx = torch.randint(len(self.choices), self.budgets.shape, generator=self.generator, device=self.log.device)
-            draws = self.choices[idx]
-            if world_mask is None or not len(world_mask):
-                self.budgets.copy_(draws)
-            else:
-                mask = world_mask if torch.is_tensor(world_mask) else wp.to_torch(world_mask)
-                self.budgets.copy_(torch.where(mask[: len(draws)].bool(), draws, self.budgets))
-
-    def commit_direct(self, applied, logs):
-        h = self.history
-        if self.active is not None:
-            # Keep each world's last valid iterate while other worlds finish their budgets.
-            self.log.copy_(torch.where(self.active[:, None], logs, self.log))
-            pair = torch.stack((self.previous, applied), dim=-1).unsqueeze(2)
-            shifted = torch.cat((pair, h[:, :, :2]), dim=2)
-            h.copy_(torch.where(self.active[:, None, None, None], shifted, h))
-            return
-        self.log.copy_(logs)
-        h[:, :, 2].copy_(h[:, :, 1])
-        h[:, :, 1].copy_(h[:, :, 0])
-        h[:, :, 0, 0].copy_(self.previous)
-        h[:, :, 0, 1].copy_(applied)
 
 
 class EmbodiedOptimizer(DirectOptimizer):

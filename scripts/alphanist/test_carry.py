@@ -12,7 +12,9 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 import warp as wp
-from embodied import A8_BUDGETS, EmbodiedOptimizer
+from embodied import EmbodiedOptimizer
+
+from newton_neural._src.nedo.joint import A8_BUDGETS
 
 
 def bound_optimizer(log_rms, absolute_scale=False, previous_scale=False):

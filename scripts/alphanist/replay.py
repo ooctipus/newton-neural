@@ -47,17 +47,18 @@ for package in sorted((LAB / "source").iterdir()):
 
 import gymnasium as gym
 from benchmark import measure
-from embodied import A8_BUDGETS, DEFAULT_LATENT_SIZE, DirectSolver, EmbodiedOptimizer
+from embodied import DEFAULT_LATENT_SIZE, DirectSolver, EmbodiedOptimizer
 from isaaclab.app import add_launcher_args, launch_simulation
 from isaaclab.utils import configclass, to_dict
 from isaaclab_newton.physics import MJWarpSolver, MJWarpSolverCfg
 from isaaclab_newton.physics.newton_solver import solver_kwargs
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils import resolve_task_config, setup_preset_cli
-from joint_optimizer import SharedJointOptimizer
 from owner_training import check_replicas
 from pilot import PairedAudit, PilotSolver, TargetPerturbation, Trainer, build_optimizer
 from rsl_rl.runners import OnPolicyRunner
+
+from newton_neural._src.nedo.joint import A8_BUDGETS, SharedJointOptimizer
 
 
 def replay_optimizer(args):

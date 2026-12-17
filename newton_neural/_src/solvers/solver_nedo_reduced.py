@@ -4,6 +4,9 @@
 """MJWarp binding for NeDO. Replace the direction of the acceleration solve and keep coupled native rows."""
 
 import contextlib
+import hashlib
+from itertools import groupby
+from pathlib import Path
 
 import newton
 import torch
@@ -11,6 +14,7 @@ import warp as wp
 from newton.solvers import SolverMuJoCo
 
 from ..core.graph import GraphedWork
+from ..nedo.joint import SharedJointOptimizer
 from ..nedo.reduced import NeDOReduced
 
 wp.set_module_options({"enable_backward": False})
@@ -81,7 +85,7 @@ class SolverNeDOReduced(SolverMuJoCo):
 
     Args:
         model: Rigid Newton model with identical joint layouts across worlds.
-        optimizer: Ordered collection of per-tree optimizers.
+        optimizer: Ordered per-tree optimizers or "alphanist_g2" for direct shared-joint updates.
         neural_iterations: Fixed number of learned directions per substep.
         use_cuda_graph: Cache the learned iterations after warm-up. External capture also works when disabled.
         **kwargs: Options for Newton's SolverMuJoCo.
@@ -91,14 +95,14 @@ class SolverNeDOReduced(SolverMuJoCo):
         self,
         model: newton.Model,
         *,
-        optimizer: NeDOReduced,
+        optimizer: NeDOReduced | str,
         neural_iterations: int = 10,
         use_cuda_graph: bool = True,
         **kwargs,
     ) -> None:
         from mujoco_warp._src import forward, smooth, solver, types
 
-        if not isinstance(optimizer, NeDOReduced):
+        if not isinstance(optimizer, NeDOReduced) and optimizer != "alphanist_g2":
             raise TypeError("Pass NeDOReduced with one NeuralReducedOptimizer per tree")
         if model.particle_count or not model.device.is_cuda:
             raise ValueError("SolverNeDOReduced requires rigid bodies on CUDA")
@@ -123,6 +127,24 @@ class SolverNeDOReduced(SolverMuJoCo):
         self.neural_iterations = neural_iterations
         self.use_cuda_graph = use_cuda_graph
         self._work = GraphedWork(self._solve, self.device, use_cuda_graph=use_cuda_graph)
+        if optimizer == "alphanist_g2":
+            # Group joints after MuJoCo compilation so welded bodies and shared fixtures follow native order.
+            mj = self.mj_model
+            roots = mj.body_rootid[mj.jnt_bodyid]
+            kinds = ("free", "ball", "slide", "hinge")
+            trees = [
+                tuple(kinds[mj.jnt_type[j]] for j in indices)
+                for _, indices in groupby(range(mj.njnt), roots.__getitem__)
+            ]
+            checkpoint = Path(__file__).parents[1] / "nedo/weights/alphanist_g2_500k.pt"
+            if (
+                hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+                != "5ecbf139c4a7e0e70d237a9b655db65f79c9b65d9dbcc5aac9706f9a71981510"
+            ):
+                raise ValueError("Invalid AlphaNIST G2 checkpoint")
+            optimizer = SharedJointOptimizer(
+                trees, checkpoint, scale_by="embodiment", absolute_scale=True, previous_scale=True
+            )
         self.optimizer = optimizer
         self._native = solver
         self._forward = forward
@@ -251,7 +273,22 @@ class SolverNeDOReduced(SolverMuJoCo):
         return wp.to_torch(ctx.alpha)
 
     def _solve(self):
-        self._iterate(self.optimizer, self.rejections)
+        optimizer = self.optimizer
+        if not isinstance(optimizer, SharedJointOptimizer):
+            self._iterate(optimizer, self.rejections)
+            return
+        self._start(optimizer)
+        dt2 = wp.to_torch(self.mjw_model.opt.timestep).reshape(-1, 1).square()
+        a = self._acceleration
+        gradient, _ = self._objective()
+        for _ in range(self.neural_iterations):
+            before = a.clone()
+            direction, logs = optimizer(gradient.clone())
+            scale = logs.exp().index_select(1, optimizer.scale_groups)
+            a.add_(direction * scale / dt2)
+            gradient, _ = self._objective()
+            optimizer.commit_direct((a - before) * dt2 / scale, logs)
+        self.mjw_data.solver_niter.fill_(self.neural_iterations)
 
     def _iterate(self, optimizer, rejections, *, trainer=None, observer=None):
         self._start(optimizer)
