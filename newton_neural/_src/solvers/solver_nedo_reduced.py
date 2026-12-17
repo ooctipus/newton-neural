@@ -21,6 +21,17 @@ wp.set_module_options({"enable_backward": False})
 
 
 @wp.kernel
+def _direct_gradient(
+    ma: wp.array2d[float],
+    smooth: wp.array2d[float],
+    constraint: wp.array2d[float],
+    gradient: wp.array2d[float],
+):
+    world, dof = wp.tid()
+    gradient[world, dof] = ma[world, dof] - smooth[world, dof] - constraint[world, dof]
+
+
+@wp.kernel
 def _objective_value_gradient(
     sparse: bool,
     ne: wp.array[int],
@@ -280,14 +291,22 @@ class SolverNeDOReduced(SolverMuJoCo):
         self._start(optimizer)
         dt2 = wp.to_torch(self.mjw_model.opt.timestep).reshape(-1, 1).square()
         a = self._acceleration
-        gradient, _ = self._objective()
+        d = self.mjw_data
         for _ in range(self.neural_iterations):
+            self._refresh_constraints()
+            wp.launch(
+                _direct_gradient,
+                dim=a.shape,
+                inputs=[d.efc.Ma, d.qfrc_smooth, d.qfrc_constraint],
+                outputs=[self._gradient],
+                device=self.device,
+            )
             before = a.clone()
-            direction, logs = optimizer(gradient.clone())
+            direction, logs = optimizer(self.last_residual)
             scale = logs.exp().index_select(1, optimizer.scale_groups)
             a.add_(direction * scale / dt2)
-            gradient, _ = self._objective()
             optimizer.commit_direct((a - before) * dt2 / scale, logs)
+        self._refresh_constraints()
         self.mjw_data.solver_niter.fill_(self.neural_iterations)
 
     def _iterate(self, optimizer, rejections, *, trainer=None, observer=None):
