@@ -87,6 +87,8 @@ class SharedJointOptimizer(DirectOptimizer):
             raise ValueError("The world baseline uses relative scales without optional inputs")
         if previous_scale and log_rms:
             raise ValueError("Choose one pair of articulation features")
+        if bf16 and (width != 192 or not previous_scale or not absolute_scale or scale_by != "embodiment"):
+            raise ValueError("BF16 kernels require the 192-wide G2 layout with previous absolute scales per embodiment")
         self.absolute_scale = absolute_scale
         self.previous_scale = previous_scale
         self.log_rms = log_rms
