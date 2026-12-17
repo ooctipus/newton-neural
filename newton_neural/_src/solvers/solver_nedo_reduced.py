@@ -97,6 +97,7 @@ class SolverNeDOReduced(SolverMuJoCo):
     Args:
         model: Rigid Newton model with identical joint layouts across worlds.
         optimizer: Ordered per-tree optimizers or "alphanist_g2" for direct shared-joint updates.
+        precision: "fp32" or "bf16" for the bundled G2 network on CUDA with Triton.
         neural_iterations: Fixed number of learned directions per substep.
         use_cuda_graph: Cache the learned iterations after warm-up. External capture also works when disabled.
         **kwargs: Options for Newton's SolverMuJoCo.
@@ -108,6 +109,7 @@ class SolverNeDOReduced(SolverMuJoCo):
         *,
         optimizer: NeDOReduced | str,
         neural_iterations: int = 10,
+        precision: str = "fp32",
         use_cuda_graph: bool = True,
         **kwargs,
     ) -> None:
@@ -115,6 +117,8 @@ class SolverNeDOReduced(SolverMuJoCo):
 
         if not isinstance(optimizer, NeDOReduced) and optimizer != "alphanist_g2":
             raise TypeError("Pass NeDOReduced with one NeuralReducedOptimizer per tree")
+        if precision != "fp32" and (precision != "bf16" or optimizer != "alphanist_g2"):
+            raise ValueError("Only the bundled alphanist_g2 optimizer supports bf16 alongside fp32")
         if model.particle_count or not model.device.is_cuda:
             raise ValueError("SolverNeDOReduced requires rigid bodies on CUDA")
         if neural_iterations < 1:
@@ -154,7 +158,12 @@ class SolverNeDOReduced(SolverMuJoCo):
             ):
                 raise ValueError("Invalid AlphaNIST G2 checkpoint")
             optimizer = SharedJointOptimizer(
-                trees, checkpoint, scale_by="embodiment", absolute_scale=True, previous_scale=True
+                trees,
+                checkpoint,
+                scale_by="embodiment",
+                absolute_scale=True,
+                previous_scale=True,
+                bf16=precision == "bf16",
             )
         self.optimizer = optimizer
         self._native = solver

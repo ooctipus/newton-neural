@@ -81,6 +81,7 @@ class SharedJointOptimizer(DirectOptimizer):
         absolute_scale=False,
         previous_scale=False,
         log_rms=False,
+        bf16=False,
     ):
         if scale_by == "world" and (absolute_scale or previous_scale or log_rms):
             raise ValueError("The world baseline uses relative scales without optional inputs")
@@ -115,6 +116,7 @@ class SharedJointOptimizer(DirectOptimizer):
                 encoder = self.weights.input_encoder[0]
                 encoder.weight = nn.Parameter(nn.functional.pad(encoder.weight.detach(), (0, inputs - 48)))
                 encoder.in_features = self.weights.input_size = inputs
+        self.bf16 = bf16
         self.frozen = None
         self.budgets = None
         self.active = None
@@ -185,6 +187,20 @@ class SharedJointOptimizer(DirectOptimizer):
             if parent >= 0:
                 other = int(mj.dof_jntid[parent])
                 edges.extend(((j, other), (other, j)))
+        if self.bf16:
+            from .g2_bf16 import trunk  # noqa: PLC0415 - Triton is optional for FP32 inference.
+
+            neighbors = [[] for _ in joints]
+            for src, dst in edges:
+                neighbors[dst].append(src)
+            degree = max(map(len, neighbors))
+            self.neighbors = torch.tensor(
+                [row + [-1] * (degree - len(row)) for row in neighbors], device=device, dtype=torch.int32
+            )
+            self.weights.bfloat16()
+            self.pool = self.pool.bfloat16()
+            self.bf16_trunk = trunk
+            return
         edges = torch.tensor(sorted(edges, key=lambda e: e[1]), device=device)
         offsets = self.nodes * torch.arange(batch, device=device)
         self.source, self.target = (edges[None] + offsets[:, None, None]).flatten(0, 1).T.contiguous()
@@ -235,7 +251,11 @@ class SharedJointOptimizer(DirectOptimizer):
             self.padded.view(batch, self.nodes, 6, 7).transpose(2, 3)
         )
         net = self.weights
-        hidden = net.trunk(self.features.flatten(0, 1), self.source, self.target, self.inv_degree)
+        features = self.features.flatten(0, 1)
+        if self.bf16:
+            hidden = self.bf16_trunk(net, features, self.neighbors)
+        else:
+            hidden = net.trunk(features, self.source, self.target, self.inv_degree)
         direction = net.direction_head(hidden).view(batch, -1).index_select(1, self.slots).tanh()
         nodes = hidden.view(batch, self.nodes, -1)
         if self.scale_by == "embodiment":
@@ -244,7 +264,7 @@ class SharedJointOptimizer(DirectOptimizer):
         else:
             raw = net.scale_head(nodes.mean(1)).index_select(1, self._selection)
         if self.absolute_scale:
-            return direction, raw
+            return direction.float(), raw.float()
         # Preserve the unit derivative at zero for the initially zero scale decoder.
         response = torch.log1p(torch.log1p(torch.where(raw >= 0, raw, -raw)))
         return direction, self.log + torch.where(raw >= 0, response, -response)
