@@ -18,7 +18,7 @@ from pilot import Trainer
 from newton_neural._src.nedo.joint import SharedJointOptimizer
 
 
-def build(trees, checkpoint=None, **options):
+def build(trees, checkpoint=None, *, device="cpu", **options):
     import mujoco
 
     bodies = []
@@ -27,8 +27,8 @@ def build(trees, checkpoint=None, **options):
         bodies.append("</body>" * len(tree))
     mj = mujoco.MjModel.from_xml_string("<mujoco><worldbody>" + "".join(bodies) + "</worldbody></mujoco>")
     net = SharedJointOptimizer(trees, checkpoint, **options)
-    net.bind(SimpleNamespace(device=wp.get_device("cpu"), mj_model=mj, mjw_data=SimpleNamespace(nworld=2)))
-    q = torch.tensor(mj.qpos0, dtype=torch.float32).repeat(2, 1)
+    net.bind(SimpleNamespace(device=wp.get_device(device), mj_model=mj, mjw_data=SimpleNamespace(nworld=2)))
+    q = torch.tensor(mj.qpos0, dtype=torch.float32, device=device).repeat(2, 1)
     net.initialize(q)
     return net, q
 
@@ -141,6 +141,25 @@ class TestSharedJoint(unittest.TestCase):
         _, changed = net(g)
         torch.testing.assert_close(logs[:, [0, 1, 3]], changed[:, [0, 1, 3]])
         self.assertFalse(torch.equal(logs[:, 2], changed[:, 2]))
+
+    @unittest.skipUnless(torch.cuda.is_available() and torch.cuda.is_bf16_supported(), "requires BF16 CUDA")
+    @torch.no_grad()
+    def test_g2_bf16_inference(self):
+        trees = [("free",), ("hinge", "hinge", "slide"), ("free",)]
+        checkpoint = Path(__file__).resolve().parents[2] / "newton_neural/_src/nedo/weights/alphanist_g2_500k.pt"
+        opts = {"device": "cuda:0", "scale_by": "embodiment", "absolute_scale": True, "previous_scale": True}
+        reference, _ = build(trees, checkpoint, **opts)
+        fast, _ = build(trees, checkpoint, bf16=True, **opts)
+        gradient = torch.linspace(-1, 1, 30, device="cuda:0").view(2, 15)
+        direction, logs = fast(gradient)
+        expected, expected_logs = reference(gradient)
+        torch.testing.assert_close(direction, expected, atol=0.025, rtol=0.02)
+        torch.testing.assert_close(logs, expected_logs, atol=0.1, rtol=0.005)
+        gradient[0].neg_()
+        changed, scales = fast(gradient)
+        self.assertFalse(torch.equal(direction[0], changed[0]))
+        torch.testing.assert_close(changed[1], direction[1])
+        torch.testing.assert_close(scales[1], logs[1])
 
     def test_absolute_features(self):
         trees = [("hinge", "hinge"), ("slide",), ("free",)]
